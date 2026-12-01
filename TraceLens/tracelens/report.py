@@ -40,7 +40,10 @@ def build_html(res: dict, signals: list, lean: dict, verdict: dict | None,
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     v_html = "<p><i>AI assessment was not run (local-only mode).</i></p>"
     if verdict:
-        v_html = (f"<h2>Assessment: {E(CATEGORY_LABELS[verdict['category']])} "
+        from .status import final_status
+        fs = final_status(verdict, res.get("media_type", "image"))
+        v_html = (f"<h1>{E(fs['headline'])}</h1><p>{E(fs['detail'])} {E(fs.get('caveat', ''))}</p>"
+                  f"<h2>Assessment: {E(CATEGORY_LABELS[verdict['category']])} "
                   f"<small>(confidence {verdict['confidence']}/100, {E(str(verdict.get('stage', '')))} pass)</small></h2><p>{E(verdict['summary'])}</p>"
                   + (f"<p><b>Method guess:</b> {E(verdict['generation_method_guess'])}</p>" if verdict.get("generation_method_guess") else "")
                   + "<h3>Visual observations</h3>" + _ul(verdict["visual_observations"])

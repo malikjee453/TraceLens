@@ -10,6 +10,7 @@ from tracelens import APP_NAME, VERSION
 from tracelens.ai import CATEGORY_LABELS, DEFAULT_MODEL, GOVERNOR, AIError, analyse_with_groq
 from tracelens.imaging import analyze_image
 from tracelens.report import build_html, build_json
+from tracelens.status import final_status
 from tracelens.signals import image_signals, leaning, video_signals
 from tracelens.video import analyze_video
 
@@ -120,33 +121,32 @@ if up is not None:
             for i, f in enumerate(out["frames"][:6]):
                 st.image(f, caption=f"Sampled frame {i + 1}", use_container_width=True)
         with right:
+            status_ = final_status(v, res["media_type"])
+            getattr(st, status_["kind"])(f"## {status_['headline']}\n\n{status_['detail']}")
+            if status_.get("caveat"):
+                st.caption(status_["caveat"])
             if v:
-                st.subheader(f"{ICON[v['category']]} {CATEGORY_LABELS[v['category']]}")
+                st.caption(f"Category: {ICON[v['category']]} {CATEGORY_LABELS[v['category']]}")
                 st.progress(v["confidence"] / 100, text=f"Confidence {v['confidence']}/100 (calibrated, capped)")
                 stage = v.get("stage")
                 if stage == "fast":
-                    st.success("⚡ Recognised as a real camera capture on the fast pass.")
+                    st.caption("⚡ Recognised on the fast pass.")
                 elif stage == "deep":
-                    st.info("🔬 Not clearly real on the fast pass, so a deep second pass was run.")
                     fp = v.get("first_pass")
-                    if fp:
-                        st.caption(f"Fast pass said: {CATEGORY_LABELS[fp['category']]} ({fp['confidence']}).")
+                    st.caption("🔬 Deep second pass was run." + (f" Fast pass said: {CATEGORY_LABELS[fp['category']]} ({fp['confidence']})." if fp else ""))
                 st.write(v["summary"])
                 if v.get("generation_method_guess"):
                     st.info(v["generation_method_guess"])
                 for n in v.get("guardrail_notes", []):
                     st.warning(n)
-            elif out["ai_error"]:
+            if not v and out["ai_error"]:
                 st.error(out["ai_error"][0])
                 if out["ai_error"][1]:
                     with st.expander("Technical details (every attempt)"):
                         st.code("\n".join(out["ai_error"][1]))
                 st.caption("Local measurements below are still valid.")
-            else:
-                st.info("AI assessment is off. Showing local measurements only.")
             lean = out["lean"]
-            st.metric("Local heuristic leaning", lean["leaning"],
-                      help="Tally of weak signals; shown for transparency, not a verdict.")
+            st.caption(f"Local signal tally (weak heuristics, not the verdict): {lean['leaning']}")
             st.caption(f"SHA-256: `{res['sha256']}`")
 
         if v:
@@ -180,7 +180,7 @@ if up is not None:
             st.json({k: v_ for k, v_ in res["exif"].items() if not str(k).startswith("GPS.")} if "exif" in res else {})
 
         html_report = build_html(res, out["signals"], out["lean"], v, out["preview"] or (out["frames"][0] if out["frames"] else None), out["ela"])
-        json_report = json.dumps(build_json(res, out["signals"], out["lean"], v), indent=2, default=str)
+        json_report = json.dumps({**build_json(res, out["signals"], out["lean"], v), "final_status": status_}, indent=2, default=str)
         d1, d2 = st.columns(2)
         stem = res["filename"].rsplit(".", 1)[0][:50]
         d1.download_button("⬇️ HTML report", html_report, f"{stem}_report.html", "text/html")

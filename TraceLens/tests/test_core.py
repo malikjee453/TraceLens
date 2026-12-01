@@ -52,3 +52,15 @@ def test_graphic_signal_blocks_high_camera_confidence():
 
 def test_json_extraction():
     assert _extract_json('<think>x</think>```json\n{"a": 1}\n```') == {"a": 1}
+
+
+def test_final_status_rules():
+    from tracelens.status import final_status
+    mk = lambda c, n: {"category": c, "confidence": n}
+    assert final_status(mk("camera_capture", 78))["key"] == "genuine"
+    assert final_status(mk("camera_capture", 50))["key"] == "genuine"
+    assert final_status(mk("camera_capture", 49))["key"] == "inconclusive"
+    assert final_status(mk("uncertain", 60))["key"] == "inconclusive"
+    assert final_status(mk("ai_generated", 49))["key"] == "inconclusive"
+    assert "video" in final_status(mk("camera_capture", 90), "video")["headline"]
+    assert final_status(None)["key"] == "no_ai"
