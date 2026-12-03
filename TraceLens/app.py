@@ -35,6 +35,27 @@ try:
 except ValueError:
     pass
 
+def config_diagnostics() -> dict:
+    """Explains WHY the server upload limit has its current value (which file or flag set it)."""
+    import pathlib
+    info: dict = {}
+    try:
+        from streamlit import config
+        opt = config.get_config_options().get("server.maxUploadSize")
+        info["server.maxUploadSize"] = getattr(opt, "value", None)
+        info["defined_by"] = str(getattr(opt, "where_defined", "unknown"))
+    except Exception as e:                     # pragma: no cover
+        info["config_error"] = str(e)
+    cwd, here = pathlib.Path.cwd(), pathlib.Path(__file__).resolve().parent
+    files = {}
+    for c in dict.fromkeys([cwd / ".streamlit" / "config.toml", here / ".streamlit" / "config.toml",
+                            pathlib.Path.home() / ".streamlit" / "config.toml"]):
+        files[str(c)] = c.read_text()[:400] if c.exists() else "(missing)"
+    info.update({"working_dir": str(cwd), "app_dir": str(here), "config_files_checked": files,
+                 "STREAMLIT_SERVER_env": {k: v for k, v in os.environ.items() if k.startswith("STREAMLIT_SERVER")}})
+    return info
+
+
 # ------------------------------------------------------------------ optional password gate
 pw = secret("APP_PASSWORD")
 if pw and not st.session_state.get("authed"):
@@ -64,6 +85,8 @@ with st.sidebar:
     model = st.text_input("Vision model", value=secret("GROQ_VISION_MODEL", DEFAULT_MODEL),
                           help="Must be a Groq model with image input and JSON mode.")
     n_frames = st.slider("Video frames to sample", 3, 12, 6)
+    with st.expander("Diagnostics (upload limit)"):
+        st.json(config_diagnostics())
     st.divider()
     st.caption("🔒 **Privacy:** files are processed in memory and are not saved by this app. With AI on, a "
                "downscaled copy goes to Groq. Do not upload sensitive evidence to a public deployment.")
@@ -92,7 +115,7 @@ st.caption(f"Limits: photos up to {_fmt_mb(EFF_IMAGE_MB)}, videos up to {_fmt_mb
 if SERVER_MAX_MB < VIDEO_MAX_MB:
     st.warning(f"The server is currently limited to {SERVER_MAX_MB} MB per upload, so the 1 GB / 3 GB limits are not "
                "active. Make sure `.streamlit/config.toml` in your repo contains `[server]` and "
-               f"`maxUploadSize = {VIDEO_MAX_MB}`, then reboot the app (Manage app → Reboot app).")
+               f"`maxUploadSize = {VIDEO_MAX_MB}`, then reboot the app (Manage app → Reboot app). Open **Diagnostics (upload limit)** in the sidebar to see why.")
 
 
 def run(file) -> dict:
