@@ -101,10 +101,11 @@ def contact_sheet(frames: list, cols: int = 3, tile: int = 560) -> Image.Image:
 
 
 def to_data_url(im: Image.Image, max_side: int = 1280, quality: int = 85) -> str:
-    im = im.convert("RGB")
-    if max(im.size) > max_side:
-        s = max_side / max(im.size)
-        im = im.resize((max(1, int(im.width * s)), max(1, int(im.height * s))), Image.LANCZOS)
+    src = im if im.mode in ("RGB", "L") else im.convert("RGB")
+    if max(src.size) > max_side:
+        sc = max_side / max(src.size)
+        src = src.resize((max(1, int(src.width * sc)), max(1, int(src.height * sc))), Image.LANCZOS, reducing_gap=2.0)
+    im = src.convert("RGB")
     for q in (quality, 75, 60, 45):
         buf = io.BytesIO()
         im.save(buf, "JPEG", quality=q)

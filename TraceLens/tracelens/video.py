@@ -2,6 +2,7 @@
 dense burst for temporal statistics. Uses OpenCV headless."""
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -30,13 +31,43 @@ def _residual(gray: np.ndarray) -> np.ndarray:
     return gray - gaussian_filter(gray, 1.5)
 
 
-def analyze_video(data: bytes, filename: str, n_frames: int = 6, burst: int = 24):
-    import cv2
-    suffix = Path(filename).suffix or ".mp4"
+CHUNK = 8 * 1024 * 1024
+
+
+def _spool(source, suffix: str):
+    """Stream the upload to a temp file in chunks while hashing it, so a multi-GB video is never copied in RAM."""
+    h, size = hashlib.sha256(), 0
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(data)
-        path = tmp.name
-    res: dict = {"media_type": "video", "filename": filename, "size_bytes": len(data), "sha256": sha256_bytes(data)}
+        if isinstance(source, (bytes, bytearray)):
+            mv = memoryview(source)
+            chunks = (mv[i:i + CHUNK] for i in range(0, len(mv), CHUNK))
+        else:
+            source.seek(0)
+            chunks = iter(lambda: source.read(CHUNK), b"")
+        for c in chunks:
+            tmp.write(c)
+            h.update(c)
+            size += len(c)
+    return tmp.name, h.hexdigest(), size
+
+
+def _head_tail(path: str, n: int = 2_000_000) -> bytes:
+    with open(path, "rb") as f:
+        head = f.read(n)
+        f.seek(0, 2)
+        size = f.tell()
+        tail = b""
+        if size > 2 * n:
+            f.seek(size - n)
+            tail = f.read(n)
+    return head + tail
+
+
+def analyze_video(source, filename: str, n_frames: int = 6, burst: int = 24):
+    """`source` is bytes or a file-like object (e.g. Streamlit's UploadedFile)."""
+    import cv2
+    path, digest, size = _spool(source, Path(filename).suffix or ".mp4")
+    res: dict = {"media_type": "video", "filename": filename, "size_bytes": size, "sha256": digest}
     frames_rgb: list = []
     try:
         probe = _ffprobe(path)
@@ -49,7 +80,7 @@ def analyze_video(data: bytes, filename: str, n_frames: int = 6, burst: int = 24
         res["codecs"] = [s.get("codec_name") for s in streams]
         res["has_audio"] = any(s.get("codec_type") == "audio" for s in streams) if probe else None
         res["ffprobe_available"] = bool(probe)
-        res["provenance"] = scan_provenance(data[:3_000_000] + data[-3_000_000:] if len(data) > 6_000_000 else data)
+        res["provenance"] = scan_provenance(_head_tail(path))
 
         cap = cv2.VideoCapture(path)
         if not cap.isOpened():

@@ -32,6 +32,13 @@ streamlit run app.py
 ## Model
 Default `qwen/qwen3.8-27b` (the only public Groq vision model in the docs when this was written; JSON mode, max 3 images/request). If you see a 404, the error message lists the models your key can actually use. It is a *preview* model; if Groq retires it, set `GROQ_VISION_MODEL` in secrets or edit the sidebar field. Check https://console.groq.com/docs/vision for current vision models.
 
+## Upload limits and hosting
+`.streamlit/config.toml` sets `server.maxUploadSize = 3072` (MB). Streamlit has one global limit, so the app enforces **1 GB for photos and 3 GB for videos** itself (`IMAGE_MAX_MB`/`VIDEO_MAX_MB` in `app.py`).
+- Streamlit keeps an upload in the server's memory, so a 3 GB video needs a host with several GB of free RAM plus 3+ GB of temp disk. Free Streamlit Community Cloud instances are small, so check its current resource limits; for files this large run the app locally or on a larger server (`streamlit run app.py`).
+- Videos are streamed to a temp file in 8 MB chunks and hashed on the way, never duplicated in RAM.
+- JPEGs above 30 megapixels are decoded at 1/2, 1/4 or 1/8 size (ELA and demosaicing checks are skipped and the report says so). Set `TRACELENS_FULL_ANALYSIS_MP` to change the 30 MP threshold if your host has more RAM. PNG/TIFF/other formats above 120 MP are refused with a clear message.
+- Even when a file is accepted, the AI step only ever receives a downscaled copy (about 1,024 px), so the AI never sees full resolution.
+
 ## Groq free-tier limits
 The default model allows **7,000 input tokens per minute** on the free tier, and every image costs ~2,048 tokens. The app therefore keeps prompts short, sends one image (videos: one contact sheet of the sampled frames), paces the fast and deep passes (the deep pass may wait up to a minute), and learns the real limit from Groq's error message. If you upgrade your Groq plan, set `GROQ_ITPM_LIMIT` in secrets so deep passes can use more images without waiting.
 

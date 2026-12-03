@@ -8,7 +8,7 @@ from PIL import Image
 
 from tracelens import APP_NAME, VERSION
 from tracelens.ai import CATEGORY_LABELS, DEFAULT_MODEL, GOVERNOR, AIError, analyse_with_groq
-from tracelens.imaging import analyze_image
+from tracelens.imaging import analyze_image, make_preview
 from tracelens.report import build_html, build_json
 from tracelens.status import final_status
 from tracelens.signals import image_signals, leaning, video_signals
@@ -73,21 +73,27 @@ st.title(f"🔎 {APP_NAME}")
 st.caption("Camera capture vs. computer-generated: measured evidence + an evidence-grounded vision-LLM review. "
            "A triage aid, not proof.")
 
-up = st.file_uploader("Select an evidence file", type=IMAGE_TYPES + VIDEO_TYPES)
+IMAGE_MAX_MB, VIDEO_MAX_MB = 1024, 3072      # keep in sync with server.maxUploadSize in .streamlit/config.toml
+up = st.file_uploader("Select an evidence file", type=IMAGE_TYPES + VIDEO_TYPES,
+                      help=f"Photos up to {IMAGE_MAX_MB // 1024} GB, videos up to {VIDEO_MAX_MB // 1024} GB.")
+st.caption("Limits: photos up to 1 GB, videos up to 3 GB. Very large files take longer to upload and analyse.")
 
 
 def run(file) -> dict:
-    data = file.getvalue()
     ext = file.name.rsplit(".", 1)[-1].lower()
     is_video = ext in VIDEO_TYPES
+    limit_mb = VIDEO_MAX_MB if is_video else IMAGE_MAX_MB
+    if file.size > limit_mb * 1024 * 1024:
+        raise ValueError(f"{file.name} is {file.size / 1024 ** 2:,.0f} MB; the limit for "
+                         f"{'videos' if is_video else 'photos'} is {limit_mb:,} MB.")
     with st.status("Examining…", expanded=True) as status:
         status.write("Hashing and measuring")
         if is_video:
-            res, frames = analyze_video(data, file.name, n_frames=n_frames)
+            res, frames = analyze_video(file, file.name, n_frames=n_frames)
             signals, preview, ela_img, ai_images = video_signals(res), None, None, frames
         else:
-            res, im, ela_img = analyze_image(data, file.name)
-            signals, preview, ai_images = image_signals(res), im, [im]
+            res, im, ela_img = analyze_image(file, file.name)
+            signals, preview, ai_images = image_signals(res), make_preview(im), [im]
         lean = leaning(signals)
         verdict, ai_error = None, None
         if use_ai:

@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
+import os
 import re
-import tempfile
-from pathlib import Path
 
 import numpy as np
 from PIL import ExifTags, Image, ImageChops, ImageEnhance
 
 # ---------------------------------------------------------------- constants
+Image.MAX_IMAGE_PIXELS = 300_000_000          # Pillow refuses > 2x this (decompression-bomb guard)
+FULL_ANALYSIS_MAX_PIXELS = int(os.environ.get("TRACELENS_FULL_ANALYSIS_MP", "30")) * 1_000_000  # JPEGs above this are decoded at 1/2, 1/4 or 1/8 size
+NON_JPEG_MAX_PIXELS = 120_000_000             # PNG/TIFF/etc. cannot be partially decoded; refuse above this
 GENERATOR_KEYWORDS = [
     "midjourney", "dall-e", "dalle", "openai", "stable diffusion", "stablediffusion",
     "sdxl", "comfyui", "automatic1111", "invokeai", "firefly", "adobe firefly",
@@ -75,8 +78,8 @@ def read_exif(im: Image.Image) -> dict:
 def scan_provenance(data: bytes) -> dict:
     """Byte-level scan for C2PA/JUMBF, XMP, IPTC digital-source-type, AI-tool strings and
     PNG text chunks. NOTE: this detects *presence*; it does not verify signatures."""
-    low = data.lower()
-    head_tail = low[:2_000_000] + low[-2_000_000:] if len(low) > 4_000_000 else low
+    raw = bytes(data[:2_000_000]) + bytes(data[-2_000_000:]) if len(data) > 4_000_000 else bytes(data)
+    head_tail = raw.lower()
     res: dict = {
         "c2pa_manifest_present": (b"c2pa" in head_tail) or (b"jumb" in head_tail and b"c2pa" in head_tail),
         "jumbf_present": b"jumb" in head_tail,
@@ -131,12 +134,21 @@ def _exif_thumbnail(data: bytes) -> bool:
 
 
 # ---------------------------------------------------------------- pixel analyses
+def _small_rgb(im: Image.Image, max_side: int) -> Image.Image:
+    """Downscale first (reducing_gap keeps it memory-light), convert afterwards."""
+    src = im if im.mode in ("RGB", "L", "RGBA") else im.convert("RGB")
+    if max(src.size) > max_side:
+        sc = max_side / max(src.size)
+        src = src.resize((max(1, int(src.width * sc)), max(1, int(src.height * sc))), Image.BILINEAR, reducing_gap=2.0)
+    return src.convert("RGB")
+
+
+def make_preview(im: Image.Image, max_side: int = 1600) -> Image.Image:
+    return _small_rgb(im, max_side)
+
+
 def _gray(im: Image.Image, max_side: int = 1024) -> np.ndarray:
-    g = im.convert("L")
-    if max(g.size) > max_side:
-        s = max_side / max(g.size)
-        g = g.resize((max(1, int(g.width * s)), max(1, int(g.height * s))), Image.LANCZOS)
-    return np.asarray(g, dtype=np.float32)
+    return np.asarray(_small_rgb(im, max_side).convert("L"), dtype=np.float32)
 
 
 def _block_stats(a: np.ndarray, b: int = 16) -> np.ndarray:
@@ -146,14 +158,17 @@ def _block_stats(a: np.ndarray, b: int = 16) -> np.ndarray:
 
 
 def ela_analysis(im: Image.Image, quality: int = 90, scale: int = 10):
-    """Returns (stats, ela_image). Only meaningful for JPEG sources."""
-    rgb = im.convert("RGB")
+    """Returns (stats, ela_image). Only meaningful for JPEG sources. Statistics use a strided greyscale
+    copy and the display image is downscaled, so large photos stay within memory."""
+    rgb = im if im.mode == "RGB" else im.convert("RGB")
     buf = io.BytesIO()
     rgb.save(buf, "JPEG", quality=quality)
     buf.seek(0)
     re_img = Image.open(buf).convert("RGB")
     diff = ImageChops.difference(rgb, re_img)
-    arr = np.asarray(diff, dtype=np.float32).mean(axis=2)
+    del re_img
+    step = max(1, int(math.sqrt(diff.width * diff.height / 12e6)))
+    arr = np.asarray(diff.convert("L"))[::step, ::step].astype(np.float32)
     blk = _block_stats(arr).mean(axis=1)
     stats = {
         "comparison_quality": quality, "display_scale": scale,
@@ -163,7 +178,8 @@ def ela_analysis(im: Image.Image, quality: int = 90, scale: int = 10):
         "note": "ELA is a visual aid. Uneven regions have many benign causes (sharp edges, text, "
                 "saturated colours, prior recompression).",
     }
-    return stats, ImageEnhance.Brightness(diff).enhance(scale)
+    disp = _small_rgb(diff, 2000)
+    return stats, ImageEnhance.Brightness(disp).enhance(scale)
 
 
 def noise_analysis(im: Image.Image) -> dict:
@@ -193,10 +209,10 @@ def sensor_analysis(im: Image.Image) -> dict:
     in the residual of un-resized photos; channel noise correlation after demosaicing."""
     from scipy.ndimage import gaussian_filter, uniform_filter
     out: dict = {}
-    rgb = im.convert("RGB")
+    rgb = im if im.mode == "RGB" else im.convert("RGB")
     if max(rgb.size) > 1280:                       # keep it cheap; noise stats survive mild downscale poorly,
         sc = 1280 / max(rgb.size)                  # so CFA below always uses a native-resolution crop
-        small = rgb.resize((int(rgb.width * sc), int(rgb.height * sc)), Image.LANCZOS)
+        small = rgb.resize((int(rgb.width * sc), int(rgb.height * sc)), Image.LANCZOS, reducing_gap=2.0)
     else:
         small = rgb
     a = np.asarray(small, dtype=np.float32)
@@ -231,23 +247,31 @@ def sensor_analysis(im: Image.Image) -> dict:
 def detail_crops(im: Image.Image, n: int = 2, size: int = 768) -> list:
     """Native-resolution crops of the most detailed regions, for the deep second pass."""
     from scipy.ndimage import gaussian_filter
-    rgb = im.convert("RGB")
+    rgb = im if im.mode == "RGB" else im.convert("RGB")
     size = min(size, min(rgb.size))
-    g = np.asarray(rgb.convert("L"), dtype=np.float32)
+    f = max(1.0, max(rgb.size) / 1600)               # find detail on a thumbnail, crop at full size
+    thumb = rgb.resize((max(1, int(rgb.width / f)), max(1, int(rgb.height / f))), Image.BILINEAR, reducing_gap=2.0)
+    g = np.asarray(thumb.convert("L"), dtype=np.float32)
     lap = np.abs(g - gaussian_filter(g, 1.5))
-    step = max(size // 2, 64)
+    ts = max(8, int(size / f))
+    step = max(ts // 2, 8)
     cands = []
-    for y in range(0, max(rgb.height - size, 0) + 1, step):
-        for x in range(0, max(rgb.width - size, 0) + 1, step):
-            cands.append((float(lap[y:y + size, x:x + size].mean()), x, y))
+    for y in range(0, max(g.shape[0] - ts, 0) + 1, step):
+        for x in range(0, max(g.shape[1] - ts, 0) + 1, step):
+            cands.append((float(lap[y:y + ts, x:x + ts].mean()), x, y))
     cands.sort(reverse=True)
     chosen: list = []
     for _, x, y in cands:
-        if all(abs(x - cx) >= size // 2 or abs(y - cy) >= size // 2 for cx, cy in chosen):
+        if all(abs(x - cx) >= ts // 2 or abs(y - cy) >= ts // 2 for cx, cy in chosen):
             chosen.append((x, y))
         if len(chosen) == n:
             break
-    return [rgb.crop((x, y, x + size, y + size)) for x, y in chosen]
+    out = []
+    for x, y in chosen:
+        X = min(int(x * f), rgb.width - size)
+        Y = min(int(y * f), rgb.height - size)
+        out.append(rgb.crop((X, Y, X + size, Y + size)))
+    return out
 
 
 def frequency_analysis(im: Image.Image) -> dict:
@@ -273,8 +297,7 @@ def frequency_analysis(im: Image.Image) -> dict:
 
 def stylization_analysis(im: Image.Image) -> dict:
     """Distinguishes flat/graphic imagery (cartoons, vectors, UI, ads) from photographic detail."""
-    small = im.convert("RGB")
-    small.thumbnail((400, 400))
+    small = _small_rgb(im, 400)
     a = np.asarray(small)
     q = (a // 8).reshape(-1, 3)
     uniq = len(np.unique(q[:, 0].astype(np.int32) * 1024 + q[:, 1] * 32 + q[:, 2]))
@@ -294,31 +317,58 @@ def dimension_hints(w: int, h: int) -> dict:
 
 
 # ---------------------------------------------------------------- orchestrator
-def analyze_image(data: bytes, filename: str) -> tuple:
-    im = Image.open(io.BytesIO(data))
-    im.load()
-    fmt = im.format
-    res: dict = {
-        "media_type": "image", "filename": filename, "size_bytes": len(data),
-        "sha256": sha256_bytes(data), "format_detected": fmt,
-        "width": im.width, "height": im.height, "mode": im.mode,
-        "has_alpha": "A" in im.mode,
-    }
-    exif = read_exif(im)
-    res["exif"] = exif
-    res["exif_tag_count"] = len(exif)
-    res["exif_thumbnail_present"] = _exif_thumbnail(data)
-    res["png_text_chunks"] = {k: str(v)[:400] for k, v in (getattr(im, "text", {}) or {}).items()}
-    res["provenance"] = scan_provenance(data)
-    res["dimension_hints"] = dimension_hints(im.width, im.height)
-    res["jpeg"] = jpeg_quant_info(im)
-    res["noise"] = noise_analysis(im)
-    res["frequency"] = frequency_analysis(im)
-    res["sensor"] = sensor_analysis(im)
-    res["stylization"] = stylization_analysis(im)
-    ela_img = None
-    if fmt == "JPEG":
-        res["ela"], ela_img = ela_analysis(im)
+def analyze_image(source, filename: str) -> tuple:
+    """`source` is bytes or a file-like object (e.g. Streamlit's UploadedFile, read without copying it)."""
+    if isinstance(source, (bytes, bytearray)):
+        fobj, buf = io.BytesIO(source), memoryview(source)
     else:
-        res["ela"] = {"note": "ELA is only produced for JPEG sources."}
-    return res, im, ela_img
+        source.seek(0)
+        fobj, buf = source, source.getbuffer()
+    try:
+        im = Image.open(fobj)
+        fmt, (ow, oh) = im.format, im.size
+        exif = read_exif(im)                      # read before draft/load
+        jpeg_info = jpeg_quant_info(im)
+        png_text = {k: str(v)[:400] for k, v in (getattr(im, "text", {}) or {}).items()}
+        downscale = 1
+        if ow * oh > FULL_ANALYSIS_MAX_PIXELS:
+            if fmt == "JPEG":
+                want = 2
+                while ow * oh / (want * want) > FULL_ANALYSIS_MAX_PIXELS and want < 8:
+                    want *= 2
+                im.draft("RGB", (max(1, ow // want), max(1, oh // want)))
+            elif ow * oh > NON_JPEG_MAX_PIXELS:
+                raise ValueError(f"This {fmt} image is {ow * oh / 1e6:.0f} megapixels; non-JPEG images above "
+                                 f"{NON_JPEG_MAX_PIXELS // 1_000_000} MP cannot be analysed here. Convert it to JPEG or downscale it.")
+        im.load()
+        downscale = max(1, round(ow / im.size[0]))
+        res: dict = {
+            "media_type": "image", "filename": filename, "size_bytes": len(buf),
+            "sha256": hashlib.sha256(buf).hexdigest(), "format_detected": fmt,
+            "width": ow, "height": oh, "mode": im.mode, "has_alpha": "A" in im.mode,
+            "analysis_downscale": downscale,
+        }
+        res["exif"] = exif
+        res["exif_tag_count"] = len(exif)
+        res["exif_thumbnail_present"] = _exif_thumbnail(bytes(buf[:140000]))
+        res["png_text_chunks"] = png_text
+        res["provenance"] = scan_provenance(buf)
+        res["dimension_hints"] = dimension_hints(ow, oh)
+        res["jpeg"] = jpeg_info
+        res["noise"] = noise_analysis(im)
+        res["frequency"] = frequency_analysis(im)
+        res["sensor"] = sensor_analysis(im)
+        ela_img = None
+        if downscale > 1:
+            res["sensor"].pop("cfa_peak_ratio", None)     # demosaicing needs native pixels
+            res["ela"] = {"note": f"Skipped: the {ow}x{oh} image was analysed at 1/{downscale} size to fit in memory."}
+        elif fmt == "JPEG":
+            res["ela"], ela_img = ela_analysis(im)
+        else:
+            res["ela"] = {"note": "ELA is only produced for JPEG sources."}
+        return res, im, ela_img
+    finally:
+        if not isinstance(source, (bytes, bytearray)):
+            buf.release()
+
+
