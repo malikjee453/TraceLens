@@ -73,16 +73,32 @@ st.title(f"🔎 {APP_NAME}")
 st.caption("Camera capture vs. computer-generated: measured evidence + an evidence-grounded vision-LLM review. "
            "A triage aid, not proof.")
 
-IMAGE_MAX_MB, VIDEO_MAX_MB = 1024, 3072      # keep in sync with server.maxUploadSize in .streamlit/config.toml
+IMAGE_MAX_MB, VIDEO_MAX_MB = 1024, 3072      # wanted limits; the server must also allow them (see below)
+try:
+    SERVER_MAX_MB = int(st.get_option("server.maxUploadSize"))   # what Streamlit is actually running with
+except Exception:
+    SERVER_MAX_MB = 200
+EFF_IMAGE_MB, EFF_VIDEO_MB = min(IMAGE_MAX_MB, SERVER_MAX_MB), min(VIDEO_MAX_MB, SERVER_MAX_MB)
+
+
+def _fmt_mb(mb):
+    return f"{mb / 1024:g} GB" if mb >= 1024 else f"{mb} MB"
+
+
 up = st.file_uploader("Select an evidence file", type=IMAGE_TYPES + VIDEO_TYPES,
-                      help=f"Photos up to {IMAGE_MAX_MB // 1024} GB, videos up to {VIDEO_MAX_MB // 1024} GB.")
-st.caption("Limits: photos up to 1 GB, videos up to 3 GB. Very large files take longer to upload and analyse.")
+                      help=f"Photos up to {_fmt_mb(EFF_IMAGE_MB)}, videos up to {_fmt_mb(EFF_VIDEO_MB)}.")
+st.caption(f"Limits: photos up to {_fmt_mb(EFF_IMAGE_MB)}, videos up to {_fmt_mb(EFF_VIDEO_MB)}. "
+           "Very large files take longer to upload and analyse.")
+if SERVER_MAX_MB < VIDEO_MAX_MB:
+    st.warning(f"The server is currently limited to {SERVER_MAX_MB} MB per upload, so the 1 GB / 3 GB limits are not "
+               "active. Make sure `.streamlit/config.toml` in your repo contains `[server]` and "
+               f"`maxUploadSize = {VIDEO_MAX_MB}`, then reboot the app (Manage app → Reboot app).")
 
 
 def run(file) -> dict:
     ext = file.name.rsplit(".", 1)[-1].lower()
     is_video = ext in VIDEO_TYPES
-    limit_mb = VIDEO_MAX_MB if is_video else IMAGE_MAX_MB
+    limit_mb = EFF_VIDEO_MB if is_video else EFF_IMAGE_MB
     if file.size > limit_mb * 1024 * 1024:
         raise ValueError(f"{file.name} is {file.size / 1024 ** 2:,.0f} MB; the limit for "
                          f"{'videos' if is_video else 'photos'} is {limit_mb:,} MB.")
